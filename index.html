@@ -55,7 +55,7 @@
   }
 </style>
 <script type="importmap">
-{ "imports": { "three": "./three.module.js" } }
+{ "imports": { "three": "./three.module.js", "three/addons/": "./addons/" } }
 </script>
 </head>
 <body>
@@ -78,6 +78,9 @@
 
 <script type="module">
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 
 /* ============================ renderer ============================ */
 const HORIZON = new THREE.Color(0xf0d3a2);
@@ -153,30 +156,100 @@ function terrainHeight(x, z){
   return base*f;
 }
 
-function makeSandTexture(){
-  const c = document.createElement('canvas'); c.width = c.height = 256;
+/* ---- shared procedural-texture helpers (all tileable, no external assets) ---- */
+function mulberry32(seed){
+  let a = seed >>> 0;
+  return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+// Tileable 2D value noise: lattice wraps mod `period`, so u,v in [0,1) tiles seamlessly.
+function periodicNoise2D(period, seed){
+  const hash = (ix, iy) => {
+    ix = ((ix % period) + period) % period; iy = ((iy % period) + period) % period;
+    let n = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041)) >>> 0;
+    n = Math.imul(n ^ (n >>> 13), 1274126177) >>> 0;
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+  };
+  return (u, v) => {
+    const x = u * period, y = v * period;
+    const ix = Math.floor(x), iy = Math.floor(y);
+    let fx = x - ix, fy = y - iy;
+    fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+    const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+    return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+  };
+}
+// FBM over a periodic 2D noise (periods wrap, so result tiles).
+function fbm2D(u, v, basePeriod, seed, octaves){
+  let amp = 0.55, p = basePeriod, sum = 0, norm = 0;
+  for (let o = 0; o < octaves; o++){
+    sum += amp * periodicNoise2D(p, seed + o * 131)(u, v);
+    norm += amp; amp *= 0.5; p *= 2;
+  }
+  return sum / norm;
+}
+// Sobel height -> tangent-space normal map canvas (wrap-aware, tileable).
+function heightToNormalCanvas(height, S, strength){
+  const c = document.createElement('canvas'); c.width = c.height = S;
   const g = c.getContext('2d');
-  g.fillStyle = '#dcb27c'; g.fillRect(0,0,256,256);
-  for (let i=0;i<9000;i++){
-    const x = Math.random()*256, y = Math.random()*256;
-    const l = Math.random();
-    g.fillStyle = l < 0.5 ? 'rgba(146,102,52,0.35)' : 'rgba(255,230,180,0.35)';
-    g.fillRect(x, y, 1.6, 1.6);
+  const img = g.createImageData(S, S);
+  const at = (x, y) => height[(((y + S) % S) * S) + ((x + S) % S)];
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++){
+    const dx = (at(x + 1, y) - at(x - 1, y)) * strength;
+    const dy = (at(x, y + 1) - at(x, y - 1)) * strength;
+    const inv = 1 / Math.hypot(dx, dy, 1);
+    const i = (y * S + x) * 4;
+    img.data[i]     = (-dx * inv * 0.5 + 0.5) * 255; // R (OpenGL: green up)
+    img.data[i + 1] = ( dy * inv * 0.5 + 0.5) * 255; // G
+    img.data[i + 2] = (inv * 0.5 + 0.5) * 255;       // B
+    img.data[i + 3] = 255;
   }
-  for (let i=0;i<60;i++){ // wind streaks
-    g.strokeStyle = 'rgba(160,115,60,0.18)';
-    g.beginPath();
-    const y = Math.random()*256;
-    g.moveTo(Math.random()*256, y);
-    g.lineTo(Math.random()*256, y + (Math.random()-0.5)*10);
-    g.stroke();
-  }
-  const tex = new THREE.CanvasTexture(c);
+  g.putImageData(img, 0, 0);
+  return c;
+}
+function canvasTexture(canvas, { repeat = 1, srgb = false } = {}){
+  const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(48, 48);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
+  tex.repeat.set(repeat, repeat);
+  if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
   return tex;
+}
+
+/* Sand: grain + wind ripples in the height field; diffuse tinted by height, normal map from Sobel. */
+function makeSandTextures(){
+  const S = 512;
+  const grain = periodicNoise2D(64, 11);
+  const grainFine = periodicNoise2D(128, 53);
+  const warpN = periodicNoise2D(8, 23);
+  const blotch = periodicNoise2D(5, 37);
+  const rnd = mulberry32(20261227);
+  const height = new Float32Array(S * S);
+  const c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d');
+  const img = g.createImageData(S, S);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++){
+    const u = x / S, v = y / S;
+    const w = warpN(u, v) - 0.5;
+    // 22 ripple cycles across the tile (integer -> tiles), warped by low-freq noise
+    let rip = 0.5 + 0.5 * Math.sin((u * 18 + w * 2.6) * Math.PI * 2);
+    rip = Math.pow(rip, 1.2);
+    let h = rip * 0.44 * (0.55 + blotch(u, v) * 0.7) + grain(u, v) * 0.38 + grainFine(u, v) * 0.16;
+    h += (rnd() - 0.5) * 0.05; // per-pixel tooth
+    const idx = y * S + x;
+    height[idx] = h;
+    const tone = 0.90 + blotch(u, v) * 0.20;              // large soft tonal patches
+    const shade = 0.90 + h * 0.17;                        // ripple troughs read slightly deeper
+    let r = 220 * tone * shade, gg = 178 * tone * shade, b = 124 * tone * (0.90 + h * 0.22);
+    if (rnd() < 0.012){ r *= 0.78; gg *= 0.78; b *= 0.80; } // sparse dark grains
+    const i = idx * 4;
+    img.data[i] = r; img.data[i + 1] = gg; img.data[i + 2] = b; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  const normalCanvas = heightToNormalCanvas(height, S, 1.7);
+  return {
+    map: canvasTexture(c, { repeat: 48, srgb: true }),
+    normalMap: canvasTexture(normalCanvas, { repeat: 48 })
+  };
 }
 
 {
@@ -201,30 +274,92 @@ function makeSandTexture(){
     colors[i*3] = tmp.r*j; colors[i*3+1] = tmp.g*j; colors[i*3+2] = tmp.b*j;
   }
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const sandTex = makeSandTextures();
   const sand = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-    map: makeSandTexture(), vertexColors:true, roughness:1.0, metalness:0.0
+    map: sandTex.map, normalMap: sandTex.normalMap,
+    normalScale: new THREE.Vector2(0.38, 0.38),
+    vertexColors:true, roughness:1.0, metalness:0.0
   }));
   sand.receiveShadow = true;
   scene.add(sand);
 }
 
 /* ============================ rocks ============================ */
+/* Procedural rocks: subdivided icospheres displaced by seeded 3D FBM noise,
+   welded + smooth-shaded, with a procedural normal/detail map. No flat facets. */
+function makeNoise3(seed){
+  const hash = (x, y, z) => {
+    let n = (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(z, 1440662683) + Math.imul(seed, 974711)) >>> 0;
+    n = Math.imul(n ^ (n >>> 13), 1274126177) >>> 0;
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+  };
+  const sm = t => t * t * (3 - 2 * t);
+  const l = (a, b, t) => a + (b - a) * t;
+  function noise(x, y, z){
+    const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z);
+    const u = sm(x - xi), v = sm(y - yi), w = sm(z - zi);
+    return l(
+      l(l(hash(xi, yi, zi), hash(xi + 1, yi, zi), u), l(hash(xi, yi + 1, zi), hash(xi + 1, yi + 1, zi), u), v),
+      l(l(hash(xi, yi, zi + 1), hash(xi + 1, yi, zi + 1), u), l(hash(xi, yi + 1, zi + 1), hash(xi + 1, yi + 1, zi + 1), u), v),
+      w);
+  }
+  return (x, y, z, octaves = 4) => {
+    let amp = 0.55, f = 1, sum = 0, norm = 0;
+    for (let o = 0; o < octaves; o++){ sum += amp * noise(x * f, y * f, z * f); norm += amp; amp *= 0.5; f *= 2.03; }
+    return sum / norm;
+  };
+}
 function makeRockGeometry(seed){
-  const geo = new THREE.IcosahedronGeometry(1, 0);
+  let geo = new THREE.IcosahedronGeometry(1, 3); // 1280 tris, subdivided (not a plain icosahedron)
+  geo = mergeVertices(geo);                      // weld duplicates -> indexed, smooth normals
+  const fbm = makeNoise3(seed);
   const pos = geo.attributes.position;
   const v = new THREE.Vector3();
-  for (let i=0;i<pos.count;i++){
-    v.fromBufferAttribute(pos, i);
-    const n = hash2(v.x*5+seed, v.y*7+v.z*3-seed);
-    v.multiplyScalar(0.72 + n*0.55);
+  const ox = seed * 13.73, oy = seed * 7.91, oz = seed * 3.17;
+  for (let i = 0; i < pos.count; i++){
+    v.fromBufferAttribute(pos, i).normalize();
+    const n = fbm(v.x * 1.45 + ox, v.y * 1.45 + oy, v.z * 1.45 + oz, 4);
+    const ridge = 1 - Math.abs(n * 2 - 1);                    // ridged detail
+    const r = 0.80 + (n - 0.5) * 0.78 + (ridge - 0.52) * 0.42;
+    v.multiplyScalar(r);
+    v.y *= 0.78;
+    if (v.y < -0.60) v.y = -0.60 + (v.y + 0.60) * 0.22;       // soft flattened base so rocks sit in sand
     pos.setXYZ(i, v.x, v.y, v.z);
   }
-  geo.computeVertexNormals();
+  geo.computeVertexNormals(); // smooth shading — no faceted look
   return geo;
 }
-const rockGeos = [makeRockGeometry(1), makeRockGeometry(7), makeRockGeometry(13)];
-const rockMats = [0x8d7a68, 0x77685c, 0x9a8468].map(c =>
-  new THREE.MeshStandardMaterial({ color:c, roughness:0.95, metalness:0.02, flatShading:true }));
+function makeRockTextures(){
+  const S = 256;
+  const rnd = mulberry32(777);
+  const height = new Float32Array(S * S);
+  const c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d');
+  const img = g.createImageData(S, S);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++){
+    const u = x / S, v = y / S;
+    let h = fbm2D(u, v, 4, 91, 4) * 0.75 + fbm2D(u, v, 32, 57, 2) * 0.25;
+    h += (rnd() - 0.5) * 0.10;
+    const idx = y * S + x;
+    height[idx] = h;
+    const tone = 165 + h * 90; // mid-gray detail multiplied by material color
+    const i = idx * 4;
+    img.data[i] = tone; img.data[i + 1] = tone * 0.99; img.data[i + 2] = tone * 0.96; img.data[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  return {
+    map: canvasTexture(c, { repeat: 2, srgb: true }),
+    normalMap: canvasTexture(heightToNormalCanvas(height, S, 1.7), { repeat: 2 })
+  };
+}
+const rockGeos = [makeRockGeometry(3), makeRockGeometry(17), makeRockGeometry(41), makeRockGeometry(83)]; // 4 distinct variants
+const rockTex = makeRockTextures();
+const rockMats = [0x9a8772, 0x857463, 0xa8946e].map(c =>
+  new THREE.MeshStandardMaterial({
+    color: c, map: rockTex.map, normalMap: rockTex.normalMap,
+    normalScale: new THREE.Vector2(1.05, 1.05),
+    roughness: 0.97, metalness: 0.0, flatShading: false
+  }));
 
 const rockGroup = new THREE.Group();
 scene.add(rockGroup);
@@ -236,7 +371,7 @@ function buildRocks(count){
     const x = Math.cos(a)*r, z = Math.sin(a)*r;
     const s = 0.35 + hash2(i*3.7, 2.9) * 1.9;
     const rock = new THREE.Mesh(rockGeos[i % rockGeos.length], rockMats[i % rockMats.length]);
-    rock.position.set(x, terrainHeight(x, z) + s*0.35, z);
+    rock.position.set(x, terrainHeight(x, z) + s*0.42, z);
     rock.scale.set(s, s*(0.6 + hash2(i,8)*0.6), s*(0.7 + hash2(i,5)*0.5));
     rock.rotation.set(hash2(i,1)*3, hash2(i,2)*6.3, hash2(i,3)*3);
     rock.castShadow = true; rock.receiveShadow = true;
@@ -245,95 +380,140 @@ function buildRocks(count){
 }
 buildRocks(90);
 
-/* ============================ armored pickup ============================ */
-function buildTruck(){
-  const g = new THREE.Group();
-  const olive = new THREE.MeshStandardMaterial({ color:0x4c5543, roughness:0.55, metalness:0.35 });
-  const dark  = new THREE.MeshStandardMaterial({ color:0x2c2f2c, roughness:0.6,  metalness:0.4 });
-  const steel = new THREE.MeshStandardMaterial({ color:0x6d7268, roughness:0.45, metalness:0.6 });
-  const glass = new THREE.MeshStandardMaterial({ color:0x16222e, roughness:0.22, metalness:0.85 });
-  const tireM = new THREE.MeshStandardMaterial({ color:0x1b1b1b, roughness:0.95, metalness:0.0 });
-  const crateM= new THREE.MeshStandardMaterial({ color:0x707a5e, roughness:0.8,  metalness:0.1 });
-  const redM  = new THREE.MeshStandardMaterial({ color:0x8a3524, roughness:0.7,  metalness:0.1 });
-  const lightM= new THREE.MeshStandardMaterial({ color:0xffe9b0, emissive:0xffca66, emissiveIntensity:0.7, roughness:0.4 });
+/* ============================ armored pickup (CC0 GLB + runtime LOD) ============================ */
+/* Model: "Truck Armored" by Quaternius (CC0), assets/truck_armored.glb (16,134 tris as authored).
+   Decimated at load: High <= 14,500 tris; Low / distance-LOD <= 5,000 tris (budgets 15,000 / 6,000). */
+const TRUCK_HIGH_TARGET = 14500, TRUCK_LOW_TARGET = 5000, TRUCK_LOD_DIST = 30;
+const truckWrap = new THREE.Group();
+truckWrap.position.set(0, terrainHeight(0, 0), 0);
+truckWrap.rotation.y = 1.02; // GLB front is +Z; this matches the previous heading
+scene.add(truckWrap);
 
-  function box(w,h,d,x,y,z,mat,rz=0){
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), mat);
-    m.position.set(x,y,z); if (rz) m.rotation.z = rz;
-    g.add(m); return m;
-  }
-  // body / chassis (length on X)
-  box(5.2, 0.55, 1.95, 0, 0.78, 0, olive);            // lower body
-  box(1.5, 0.42, 1.85, 1.95, 1.18, 0, olive, -0.06);  // hood
-  box(1.7, 0.95, 1.9, 0.55, 1.58, 0, olive);          // cab
-  box(0.08, 0.72, 1.66, 1.4, 1.62, 0, glass, -0.28);  // windshield
-  box(1.1, 0.62, 0.06, 0.62, 1.66, 0.97, glass);      // side windows
-  box(1.1, 0.62, 0.06, 0.62, 1.66, -0.97, glass);
-  box(1.9, 0.12, 2.06, 0.55, 2.1, 0, dark);           // roof armor plate
-  // bed + walls
-  box(2.2, 0.16, 1.95, -1.55, 1.1, 0, dark);
-  box(2.2, 0.62, 0.1, -1.55, 1.44, 0.93, olive);
-  box(2.2, 0.62, 0.1, -1.55, 1.44, -0.93, olive);
-  box(0.1, 0.62, 1.95, -2.62, 1.44, 0, olive);
-  // armor skirts + fenders
-  box(4.7, 0.46, 0.08, 0, 0.66, 1.03, dark);
-  box(4.7, 0.46, 0.08, 0, 0.66, -1.03, dark);
-  box(1.25, 0.18, 0.3, 1.75, 1.12, 1.0, dark);
-  box(1.25, 0.18, 0.3, 1.75, 1.12, -1.0, dark);
-  box(1.25, 0.18, 0.3, -1.75, 1.12, 1.0, dark);
-  box(1.25, 0.18, 0.3, -1.75, 1.12, -1.0, dark);
-  // bull bar
-  const bar = (x,y,z,horiz) => {
-    const geo = horiz ? new THREE.CylinderGeometry(0.055,0.055,1.7,10) : new THREE.CylinderGeometry(0.055,0.055,0.85,10);
-    const m = new THREE.Mesh(geo, steel);
-    m.position.set(x,y,z);
-    if (horiz) m.rotation.x = Math.PI/2; else m.rotation.z = 0;
-    g.add(m);
-  };
-  bar(2.78, 0.62, 0.72, false); bar(2.78, 0.62, -0.72, false);
-  bar(2.82, 0.98, 0, true); bar(2.82, 0.62, 0, true);
-  // roof rack + crates
-  box(1.7, 0.07, 1.8, 0.55, 2.24, 0, steel);
-  box(0.7, 0.4, 0.55, 0.25, 2.48, 0.4, crateM);
-  box(0.55, 0.34, 0.5, 0.95, 2.45, -0.45, crateM);
-  box(0.85, 0.42, 0.6, -1.7, 1.4, 0.3, crateM);        // crate in bed
-  box(0.32, 0.55, 0.16, -2.45, 1.42, 0.83, redM);      // jerrycans
-  box(0.32, 0.55, 0.16, -2.45, 1.42, -0.83, redM);
-  // snorkel + antenna + exhaust
-  const snorkel = new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,1.05,10), dark);
-  snorkel.position.set(1.45, 1.75, 1.02); g.add(snorkel);
-  box(0.34, 0.14, 0.14, 1.45, 2.3, 1.02, dark);
-  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.015,0.015,1.7,6), dark);
-  antenna.position.set(-2.35, 2.1, -0.85); g.add(antenna);
-  const exhaust = new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.06,1.6,10), steel);
-  exhaust.rotation.z = Math.PI/2;
-  exhaust.position.set(-1.3, 0.42, -1.08); g.add(exhaust);
-  // headlights
-  box(0.08, 0.22, 0.42, 2.62, 1.08, 0.62, lightM);
-  box(0.08, 0.22, 0.42, 2.62, 1.08, -0.62, lightM);
-  // wheels + spare
-  function wheel(x, z, spare=false){
-    const w = new THREE.Group();
-    const t = new THREE.Mesh(new THREE.CylinderGeometry(0.52,0.52,0.38,22), tireM);
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.24,0.24,0.4,14), steel);
-    w.add(t, hub);
-    if (spare){ w.rotation.z = Math.PI/2; w.position.set(x, 1.05, z); }
-    else { w.rotation.x = Math.PI/2; w.position.set(x, 0.52, z); }
-    g.add(w);
-  }
-  wheel(1.75, 1.02); wheel(1.75, -1.02); wheel(-1.75, 1.02); wheel(-1.75, -1.02);
-  wheel(-2.72, 0, true);
-  // mud flaps / steps
-  box(0.9, 0.07, 0.3, 0.55, 0.42, 1.05, steel);
-  box(0.9, 0.07, 0.3, 0.55, 0.42, -1.05, steel);
+let truckHigh = null, truckLow = null, truckLODObj = null;
+const truckInfo = { ready: false, highTris: 0, lowTris: 0, originalTris: 16134 };
 
-  g.traverse(o => { if (o.isMesh){ o.castShadow = true; o.receiveShadow = true; } });
+function geoTriCount(geo){
+  return Math.floor((geo.index ? geo.index.count : geo.attributes.position.count) / 3);
+}
+const simplifier = new SimplifyModifier();
+// Vertex-clustering decimation: guaranteed tri reduction (meshopt floors ~5.2k on the body mesh).
+function clusterDecimate(geo, target){
+  const posAttr = geo.attributes.position;
+  const vcount = posAttr.count;
+  const srcIndex = geo.index ? geo.index.array : null;
+  const min = new THREE.Vector3(Infinity, Infinity, Infinity), max = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+  const v = new THREE.Vector3();
+  for (let i = 0; i < vcount; i++){ v.fromBufferAttribute(posAttr, i); min.min(v); max.max(v); }
+  const diag = min.distanceTo(max) || 1;
+  const attrNames = Object.keys(geo.attributes);
+  function build(cell){
+    const clusters = new Map();
+    const remap = new Int32Array(vcount);
+    for (let i = 0; i < vcount; i++){
+      const x = posAttr.getX(i), y = posAttr.getY(i), z = posAttr.getZ(i);
+      const key = Math.floor(x / cell) + ',' + Math.floor(y / cell) + ',' + Math.floor(z / cell);
+      let c = clusters.get(key);
+      if (!c){ c = { id: clusters.size, sums: {}, n: 0 }; clusters.set(key, c); }
+      for (const name of attrNames){
+        const a = geo.attributes[name], it = a.itemSize;
+        if (!c.sums[name]) c.sums[name] = new Float64Array(it);
+        for (let k = 0; k < it; k++) c.sums[name][k] += a.getComponent(i, k);
+      }
+      c.n++; remap[i] = c.id;
+    }
+    const out = [];
+    const triTotal = srcIndex ? srcIndex.length / 3 : vcount / 3;
+    for (let t = 0; t < triTotal; t++){
+      const a = remap[srcIndex ? srcIndex[t * 3] : t * 3], b = remap[srcIndex ? srcIndex[t * 3 + 1] : t * 3 + 1], c = remap[srcIndex ? srcIndex[t * 3 + 2] : t * 3 + 2];
+      if (a !== b && b !== c && a !== c) out.push(a, b, c);
+    }
+    return { count: out.length / 3, clusters, out };
+  }
+  let lo = diag * 0.001, hi = diag * 0.30, bestCell = hi, best = null;
+  for (let it = 0; it < 22; it++){
+    const mid = (lo + hi) / 2;
+    const b = build(mid);
+    if (b.count > target){ lo = mid; } else { hi = mid; bestCell = mid; best = b; }
+  }
+  if (!best) best = build(bestCell);
+  const outGeo = new THREE.BufferGeometry();
+  const clusters = [...best.clusters.values()];
+  for (const name of attrNames){
+    const a = geo.attributes[name], it = a.itemSize;
+    const arr = new a.array.constructor(clusters.length * it);
+    clusters.forEach((c, idx) => { for (let k = 0; k < it; k++) arr[idx * it + k] = c.sums[name][k] / c.n; });
+    if (name === 'normal'){
+      for (let i = 0; i < clusters.length; i++){
+        const x = arr[i * 3], y = arr[i * 3 + 1], z = arr[i * 3 + 2], l = Math.hypot(x, y, z) || 1;
+        arr[i * 3] = x / l; arr[i * 3 + 1] = y / l; arr[i * 3 + 2] = z / l;
+      }
+    }
+    outGeo.setAttribute(name, new THREE.BufferAttribute(arr, it));
+  }
+  outGeo.setIndex(best.out);
+  return outGeo;
+}
+async function simplifyToTris(geo, target){
+  let g = geo.clone();
+  let cur = geoTriCount(g), guard = 0, escalation = 1.0;
+  while (cur > target && guard++ < 12){
+    const verts = g.attributes.position.count;
+    const remove = Math.max(8, Math.round(verts * (1 - target / cur) * escalation));
+    const next = await simplifier.modify(g, remove);
+    const nc = geoTriCount(next);
+    if (nc >= cur){ escalation *= 1.6; continue; } // meshopt removed too little; push harder
+    g = next; cur = nc; escalation = 1.0;
+  }
+  if (cur > target) g = clusterDecimate(g, target); // meshopt floor -> clustering guarantees the budget
   return g;
 }
-const truck = buildTruck();
-truck.position.set(0, terrainHeight(0,0), 0);
-truck.rotation.y = -0.55;
-scene.add(truck);
+async function makeTruckVersion(template, targetTotal){
+  const clone = template.clone(true);
+  const meshes = [];
+  clone.traverse(o => { if (o.isMesh) meshes.push(o); });
+  const counts = meshes.map(m => geoTriCount(m.geometry));
+  const total = counts.reduce((a, b) => a + b, 0);
+  await Promise.all(meshes.map(async (m, i) => {
+    const t = counts[i] < 80 ? counts[i] : Math.max(24, Math.round(counts[i] * targetTotal / total));
+    m.geometry = await simplifyToTris(m.geometry, t);
+    console.log('[truck] target ' + targetTotal + ' mesh ' + i + ': ' + counts[i] + ' -> ' + geoTriCount(m.geometry) + ' tris (wanted ' + t + ')');
+  }));
+  let tris = meshes.reduce((a, m) => a + geoTriCount(m.geometry), 0);
+  let guard2 = 0;
+  while (tris > targetTotal && guard2++ < 8){
+    let big = meshes[0];
+    for (const m of meshes) if (geoTriCount(m.geometry) > geoTriCount(big.geometry)) big = m;
+    big.geometry = await simplifyToTris(big.geometry, Math.max(24, Math.floor(geoTriCount(big.geometry) * (targetTotal / tris) * 0.95)));
+    tris = meshes.reduce((a, m) => a + geoTriCount(m.geometry), 0);
+  }
+  clone.traverse(o => { if (o.isMesh){ o.castShadow = true; o.receiveShadow = true; } });
+  return { group: clone, tris };
+}
+function buildTruckLOD(){
+  if (!truckHigh || !truckLow) return;
+  if (truckLODObj) truckWrap.remove(truckLODObj);
+  truckLODObj = new THREE.LOD();
+  truckHigh.visible = true; truckLow.visible = true; // LOD.update may have hidden the far level; reset before re-adding
+  if (quality === 'High'){
+    truckLODObj.addLevel(truckHigh, 0);
+    truckLODObj.addLevel(truckLow, TRUCK_LOD_DIST);
+  } else {
+    truckLODObj.addLevel(truckLow, 0);
+  }
+  truckWrap.add(truckLODObj);
+}
+new GLTFLoader().load('assets/truck_armored.glb', async gltf => {
+  try {
+    const [hi, lo] = await Promise.all([
+      makeTruckVersion(gltf.scene, TRUCK_HIGH_TARGET),
+      makeTruckVersion(gltf.scene, TRUCK_LOW_TARGET)
+    ]);
+    truckHigh = hi.group; truckLow = lo.group;
+    truckInfo.highTris = hi.tris; truckInfo.lowTris = lo.tris; truckInfo.ready = true;
+    buildTruckLOD();
+    console.log('[truck] decimated: high=' + hi.tris + ' tris, low=' + lo.tris + ' tris (budgets 15000/6000)');
+  } catch (err) { console.error('[truck] LOD build failed', err); }
+}, undefined, err => console.error('[truck] GLB load failed', err));
 
 /* ============================ camera controls (touch drag look) ============================ */
 const target = new THREE.Vector3(0, 1.7, 0);
@@ -407,6 +587,7 @@ function applyQuality(q){
     if (sun.shadow.map){ sun.shadow.map.dispose(); sun.shadow.map = null; }
   }
   buildRocks(q === 'High' ? 90 : 22);
+  buildTruckLOD(); // Low forces the <=5,000-tri version; High restores detail + distance LOD
 }
 qLow.addEventListener('click', () => applyQuality('Low'));
 qHigh.addEventListener('click', () => applyQuality('High'));
@@ -441,6 +622,7 @@ window.__game = {
   isScoped: () => scoped,
   getFov: () => camera.fov,
   getQuality: () => quality,
+  getTruckInfo: () => ({ ...truckInfo }),
   three: THREE
 };
 animate();
