@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Desert Ridge — Three.js test</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#f0d3a2; }
+  #app { position:fixed; inset:0; touch-action:none; }
+  #app canvas { display:block; }
+  .panel {
+    position:fixed; z-index:10; color:#2e1f0e;
+    background:rgba(255,244,220,.85); border:1px solid rgba(120,85,40,.35);
+    border-radius:14px; padding:10px 12px;
+    font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+  }
+  #hud { left:12px; top:12px; max-width:230px; }
+  #hud .title { font-size:17px; font-weight:700; letter-spacing:.03em; }
+  #hud .sub { font-size:12px; opacity:.75; margin-top:2px; }
+  #fps { font-size:15px; font-weight:700; margin-top:6px; font-variant-numeric: tabular-nums; }
+  #fps span { font-weight:400; font-size:12px; opacity:.7; }
+  .qrow { display:flex; gap:8px; margin-top:8px; }
+  .qbtn {
+    flex:1; min-height:44px; border-radius:10px; border:1px solid rgba(120,85,40,.5);
+    background:rgba(255,255,255,.55); color:#2e1f0e; font-size:15px; font-weight:600;
+  }
+  .qbtn.active { background:#8a5a28; color:#fff6e6; border-color:#8a5a28; }
+  #hint {
+    left:12px; bottom:14px; font-size:13px; padding:8px 12px;
+  }
+  #scopeBtn {
+    position:fixed; z-index:11; right:16px; bottom:22px;
+    width:84px; height:84px; border-radius:50%;
+    border:2px solid rgba(60,40,15,.55);
+    background:radial-gradient(circle at 35% 30%, #ffe9bd, #c98f4e 75%);
+    color:#2e1f0e; font-size:16px; font-weight:800; letter-spacing:.06em;
+    box-shadow:0 6px 18px rgba(60,35,5,.35);
+  }
+  #scopeBtn.on { background:radial-gradient(circle at 35% 30%, #ffd88f, #8a5a28 75%); color:#fff6e6; }
+  #crosshair {
+    position:fixed; z-index:9; left:50%; top:50%; width:120px; height:120px;
+    transform:translate(-50%,-50%); pointer-events:none; display:none;
+  }
+  #crosshair .ring {
+    position:absolute; inset:18px; border:2px solid rgba(30,20,8,.85); border-radius:50%;
+    box-shadow:0 0 0 1px rgba(255,240,200,.5) inset;
+  }
+  #crosshair .h, #crosshair .v { position:absolute; background:rgba(30,20,8,.85); }
+  #crosshair .h { left:0; right:0; top:50%; height:2px; margin-top:-1px; }
+  #crosshair .v { top:0; bottom:0; left:50%; width:2px; margin-left:-1px; }
+  #crosshair .dot {
+    position:absolute; left:50%; top:50%; width:6px; height:6px; margin:-3px 0 0 -3px;
+    background:#ff3b1f; border-radius:50%;
+  }
+</style>
+<script type="importmap">
+{ "imports": { "three": "./three.module.js" } }
+</script>
+</head>
+<body>
+<div id="app"></div>
+
+<div id="hud" class="panel">
+  <div class="title">DESERT RIDGE</div>
+  <div class="sub">Three.js 0.188.0 · ACES · sRGB</div>
+  <div id="fps">FPS: -- <span>(--)</span></div>
+  <div class="qrow">
+    <button id="qLow" class="qbtn" type="button">Low</button>
+    <button id="qHigh" class="qbtn active" type="button">High</button>
+  </div>
+</div>
+
+<div id="hint" class="panel">Drag to look around</div>
+<button id="scopeBtn" type="button" aria-pressed="false">SCOPE</button>
+
+<div id="crosshair"><div class="ring"></div><div class="h"></div><div class="v"></div><div class="dot"></div></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================ renderer ============================ */
+const HORIZON = new THREE.Color(0xf0d3a2);
+const ZENITH  = new THREE.Color(0x6f9fd8);
+
+const renderer = new THREE.WebGLRenderer({ antialias:true, powerPreference:'high-performance' });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.getElementById('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(HORIZON.getHex(), 45, 230);
+
+const camera = new THREE.PerspectiveCamera(58, window.innerWidth/window.innerHeight, 0.1, 900);
+
+/* ============================ sky dome ============================ */
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(420, 32, 16),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite:false, fog:false,
+    uniforms: {
+      topColor:     { value: ZENITH },
+      horizonColor: { value: HORIZON },
+      bottomColor:  { value: new THREE.Color(0xd9a86c) }
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `
+      uniform vec3 topColor; uniform vec3 horizonColor; uniform vec3 bottomColor;
+      varying vec3 vDir;
+      void main(){
+        float h = clamp(vDir.y, -1.0, 1.0);
+        vec3 c = h >= 0.0
+          ? mix(horizonColor, topColor, pow(h, 0.55))
+          : mix(horizonColor, bottomColor, pow(clamp(-h*1.6,0.0,1.0), 0.8));
+        gl_FragColor = vec4(c, 1.0);
+      }`
+  })
+);
+scene.add(sky);
+
+/* ============================ lights ============================ */
+scene.add(new THREE.HemisphereLight(0xbdd8ff, 0xc99a5e, 0.85));
+
+const sun = new THREE.DirectionalLight(0xffe2b0, 3.0);
+sun.position.set(-42, 55, 26);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -38; sun.shadow.camera.right = 38;
+sun.shadow.camera.top = 38;   sun.shadow.camera.bottom = -38;
+sun.shadow.camera.near = 5;   sun.shadow.camera.far = 180;
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.03;
+scene.add(sun);
+scene.add(sun.target);
+
+/* ============================ terrain ============================ */
+function hash2(x, z){ const s = Math.sin(x*127.1 + z*311.7) * 43758.5453; return s - Math.floor(s); }
+function terrainHeight(x, z){
+  const base = Math.sin(x*0.05)*Math.cos(z*0.055)*2.4
+             + Math.sin(x*0.013+1.3)*Math.cos(z*0.017+0.6)*5.0
+             + Math.sin((x*0.6+z)*0.16)*0.5
+             + Math.sin(x*0.35)*Math.sin(z*0.31)*0.18;
+  const d = Math.sqrt(x*x + z*z);
+  const t = THREE.MathUtils.clamp((d-7)/11, 0, 1);
+  const f = t*t*(3-2*t); // smoothstep flatten near truck
+  return base*f;
+}
+
+function makeSandTexture(){
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#dcb27c'; g.fillRect(0,0,256,256);
+  for (let i=0;i<9000;i++){
+    const x = Math.random()*256, y = Math.random()*256;
+    const l = Math.random();
+    g.fillStyle = l < 0.5 ? 'rgba(146,102,52,0.35)' : 'rgba(255,230,180,0.35)';
+    g.fillRect(x, y, 1.6, 1.6);
+  }
+  for (let i=0;i<60;i++){ // wind streaks
+    g.strokeStyle = 'rgba(160,115,60,0.18)';
+    g.beginPath();
+    const y = Math.random()*256;
+    g.moveTo(Math.random()*256, y);
+    g.lineTo(Math.random()*256, y + (Math.random()-0.5)*10);
+    g.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(48, 48);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+{
+  const geo = new THREE.PlaneGeometry(520, 520, 150, 150);
+  geo.rotateX(-Math.PI/2);
+  const pos = geo.attributes.position;
+  for (let i=0;i<pos.count;i++){
+    pos.setY(i, terrainHeight(pos.getX(i), pos.getZ(i)));
+  }
+  geo.computeVertexNormals();
+  // vertex-color contrast: darker in dips / on steep slopes, jittered per-vertex
+  const colors = new Float32Array(pos.count*3);
+  const nor = geo.attributes.normal;
+  const cHi = new THREE.Color(1.0, 0.98, 0.92), cLo = new THREE.Color(0.74, 0.64, 0.5);
+  const tmp = new THREE.Color();
+  for (let i=0;i<pos.count;i++){
+    const x = pos.getX(i), z = pos.getZ(i), y = pos.getY(i);
+    const slope = 1 - nor.getY(i);
+    const hMix = THREE.MathUtils.clamp(0.5 + y*0.045, 0, 1);
+    tmp.copy(cLo).lerp(cHi, hMix).multiplyScalar(1 - slope*1.1);
+    const j = 0.94 + hash2(x*3.1, z*3.1)*0.12;
+    colors[i*3] = tmp.r*j; colors[i*3+1] = tmp.g*j; colors[i*3+2] = tmp.b*j;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const sand = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+    map: makeSandTexture(), vertexColors:true, roughness:1.0, metalness:0.0
+  }));
+  sand.receiveShadow = true;
+  scene.add(sand);
+}
+
+/* ============================ rocks ============================ */
+function makeRockGeometry(seed){
+  const geo = new THREE.IcosahedronGeometry(1, 0);
+  const pos = geo.attributes.position;
+  const v = new THREE.Vector3();
+  for (let i=0;i<pos.count;i++){
+    v.fromBufferAttribute(pos, i);
+    const n = hash2(v.x*5+seed, v.y*7+v.z*3-seed);
+    v.multiplyScalar(0.72 + n*0.55);
+    pos.setXYZ(i, v.x, v.y, v.z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+const rockGeos = [makeRockGeometry(1), makeRockGeometry(7), makeRockGeometry(13)];
+const rockMats = [0x8d7a68, 0x77685c, 0x9a8468].map(c =>
+  new THREE.MeshStandardMaterial({ color:c, roughness:0.95, metalness:0.02, flatShading:true }));
+
+const rockGroup = new THREE.Group();
+scene.add(rockGroup);
+function buildRocks(count){
+  while (rockGroup.children.length) rockGroup.remove(rockGroup.children[0]);
+  for (let i=0;i<count;i++){
+    const a = hash2(i*1.7, 4.2) * Math.PI * 2;
+    const r = 7 + hash2(i*2.3, 9.1) * 68;
+    const x = Math.cos(a)*r, z = Math.sin(a)*r;
+    const s = 0.35 + hash2(i*3.7, 2.9) * 1.9;
+    const rock = new THREE.Mesh(rockGeos[i % rockGeos.length], rockMats[i % rockMats.length]);
+    rock.position.set(x, terrainHeight(x, z) + s*0.35, z);
+    rock.scale.set(s, s*(0.6 + hash2(i,8)*0.6), s*(0.7 + hash2(i,5)*0.5));
+    rock.rotation.set(hash2(i,1)*3, hash2(i,2)*6.3, hash2(i,3)*3);
+    rock.castShadow = true; rock.receiveShadow = true;
+    rockGroup.add(rock);
+  }
+}
+buildRocks(90);
+
+/* ============================ armored pickup ============================ */
+function buildTruck(){
+  const g = new THREE.Group();
+  const olive = new THREE.MeshStandardMaterial({ color:0x4c5543, roughness:0.55, metalness:0.35 });
+  const dark  = new THREE.MeshStandardMaterial({ color:0x2c2f2c, roughness:0.6,  metalness:0.4 });
+  const steel = new THREE.MeshStandardMaterial({ color:0x6d7268, roughness:0.45, metalness:0.6 });
+  const glass = new THREE.MeshStandardMaterial({ color:0x16222e, roughness:0.22, metalness:0.85 });
+  const tireM = new THREE.MeshStandardMaterial({ color:0x1b1b1b, roughness:0.95, metalness:0.0 });
+  const crateM= new THREE.MeshStandardMaterial({ color:0x707a5e, roughness:0.8,  metalness:0.1 });
+  const redM  = new THREE.MeshStandardMaterial({ color:0x8a3524, roughness:0.7,  metalness:0.1 });
+  const lightM= new THREE.MeshStandardMaterial({ color:0xffe9b0, emissive:0xffca66, emissiveIntensity:0.7, roughness:0.4 });
+
+  function box(w,h,d,x,y,z,mat,rz=0){
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), mat);
+    m.position.set(x,y,z); if (rz) m.rotation.z = rz;
+    g.add(m); return m;
+  }
+  // body / chassis (length on X)
+  box(5.2, 0.55, 1.95, 0, 0.78, 0, olive);            // lower body
+  box(1.5, 0.42, 1.85, 1.95, 1.18, 0, olive, -0.06);  // hood
+  box(1.7, 0.95, 1.9, 0.55, 1.58, 0, olive);          // cab
+  box(0.08, 0.72, 1.66, 1.4, 1.62, 0, glass, -0.28);  // windshield
+  box(1.1, 0.62, 0.06, 0.62, 1.66, 0.97, glass);      // side windows
+  box(1.1, 0.62, 0.06, 0.62, 1.66, -0.97, glass);
+  box(1.9, 0.12, 2.06, 0.55, 2.1, 0, dark);           // roof armor plate
+  // bed + walls
+  box(2.2, 0.16, 1.95, -1.55, 1.1, 0, dark);
+  box(2.2, 0.62, 0.1, -1.55, 1.44, 0.93, olive);
+  box(2.2, 0.62, 0.1, -1.55, 1.44, -0.93, olive);
+  box(0.1, 0.62, 1.95, -2.62, 1.44, 0, olive);
+  // armor skirts + fenders
+  box(4.7, 0.46, 0.08, 0, 0.66, 1.03, dark);
+  box(4.7, 0.46, 0.08, 0, 0.66, -1.03, dark);
+  box(1.25, 0.18, 0.3, 1.75, 1.12, 1.0, dark);
+  box(1.25, 0.18, 0.3, 1.75, 1.12, -1.0, dark);
+  box(1.25, 0.18, 0.3, -1.75, 1.12, 1.0, dark);
+  box(1.25, 0.18, 0.3, -1.75, 1.12, -1.0, dark);
+  // bull bar
+  const bar = (x,y,z,horiz) => {
+    const geo = horiz ? new THREE.CylinderGeometry(0.055,0.055,1.7,10) : new THREE.CylinderGeometry(0.055,0.055,0.85,10);
+    const m = new THREE.Mesh(geo, steel);
+    m.position.set(x,y,z);
+    if (horiz) m.rotation.x = Math.PI/2; else m.rotation.z = 0;
+    g.add(m);
+  };
+  bar(2.78, 0.62, 0.72, false); bar(2.78, 0.62, -0.72, false);
+  bar(2.82, 0.98, 0, true); bar(2.82, 0.62, 0, true);
+  // roof rack + crates
+  box(1.7, 0.07, 1.8, 0.55, 2.24, 0, steel);
+  box(0.7, 0.4, 0.55, 0.25, 2.48, 0.4, crateM);
+  box(0.55, 0.34, 0.5, 0.95, 2.45, -0.45, crateM);
+  box(0.85, 0.42, 0.6, -1.7, 1.4, 0.3, crateM);        // crate in bed
+  box(0.32, 0.55, 0.16, -2.45, 1.42, 0.83, redM);      // jerrycans
+  box(0.32, 0.55, 0.16, -2.45, 1.42, -0.83, redM);
+  // snorkel + antenna + exhaust
+  const snorkel = new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,1.05,10), dark);
+  snorkel.position.set(1.45, 1.75, 1.02); g.add(snorkel);
+  box(0.34, 0.14, 0.14, 1.45, 2.3, 1.02, dark);
+  const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.015,0.015,1.7,6), dark);
+  antenna.position.set(-2.35, 2.1, -0.85); g.add(antenna);
+  const exhaust = new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.06,1.6,10), steel);
+  exhaust.rotation.z = Math.PI/2;
+  exhaust.position.set(-1.3, 0.42, -1.08); g.add(exhaust);
+  // headlights
+  box(0.08, 0.22, 0.42, 2.62, 1.08, 0.62, lightM);
+  box(0.08, 0.22, 0.42, 2.62, 1.08, -0.62, lightM);
+  // wheels + spare
+  function wheel(x, z, spare=false){
+    const w = new THREE.Group();
+    const t = new THREE.Mesh(new THREE.CylinderGeometry(0.52,0.52,0.38,22), tireM);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.24,0.24,0.4,14), steel);
+    w.add(t, hub);
+    if (spare){ w.rotation.z = Math.PI/2; w.position.set(x, 1.05, z); }
+    else { w.rotation.x = Math.PI/2; w.position.set(x, 0.52, z); }
+    g.add(w);
+  }
+  wheel(1.75, 1.02); wheel(1.75, -1.02); wheel(-1.75, 1.02); wheel(-1.75, -1.02);
+  wheel(-2.72, 0, true);
+  // mud flaps / steps
+  box(0.9, 0.07, 0.3, 0.55, 0.42, 1.05, steel);
+  box(0.9, 0.07, 0.3, 0.55, 0.42, -1.05, steel);
+
+  g.traverse(o => { if (o.isMesh){ o.castShadow = true; o.receiveShadow = true; } });
+  return g;
+}
+const truck = buildTruck();
+truck.position.set(0, terrainHeight(0,0), 0);
+truck.rotation.y = -0.55;
+scene.add(truck);
+
+/* ============================ camera controls (touch drag look) ============================ */
+const target = new THREE.Vector3(0, 1.7, 0);
+let yaw = 0.85, pitch = 0.30, radius = 15;
+let scoped = false, fovNow = 58;
+const FOV_NORMAL = 58, FOV_SCOPE = 16;
+
+function updateCamera(){
+  const sens = scoped ? 0.35 : 1.0;
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  camera.position.set(
+    target.x + radius * cp * Math.sin(yaw),
+    target.y + radius * sp,
+    target.z + radius * cp * Math.cos(yaw)
+  );
+  camera.lookAt(target);
+  const want = scoped ? FOV_SCOPE : FOV_NORMAL;
+  const nf = fovNow + (want - fovNow) * 0.18;
+  if (Math.abs(nf - fovNow) > 0.01 || camera.fov !== fovNow){
+    fovNow = nf; camera.fov = fovNow; camera.updateProjectionMatrix();
+  }
+  return sens;
+}
+
+const el = renderer.domElement;
+let dragging = false, lastX = 0, lastY = 0, activePointer = null;
+el.style.touchAction = 'none';
+el.addEventListener('pointerdown', e => {
+  if (activePointer !== null) return;
+  activePointer = e.pointerId; dragging = true;
+  lastX = e.clientX; lastY = e.clientY;
+  el.setPointerCapture(e.pointerId);
+});
+el.addEventListener('pointermove', e => {
+  if (!dragging || e.pointerId !== activePointer) return;
+  const sens = scoped ? 0.35 : 1.0;
+  yaw -= (e.clientX - lastX) * 0.005 * sens;
+  pitch += (e.clientY - lastY) * 0.004 * sens;
+  pitch = THREE.MathUtils.clamp(pitch, 0.06, 1.25);
+  lastX = e.clientX; lastY = e.clientY;
+});
+function endDrag(e){
+  if (e.pointerId !== activePointer) return;
+  activePointer = null; dragging = false;
+}
+el.addEventListener('pointerup', endDrag);
+el.addEventListener('pointercancel', endDrag);
+
+/* ============================ scope toggle ============================ */
+const scopeBtn = document.getElementById('scopeBtn');
+const crosshair = document.getElementById('crosshair');
+scopeBtn.addEventListener('click', () => {
+  scoped = !scoped;
+  scopeBtn.classList.toggle('on', scoped);
+  scopeBtn.setAttribute('aria-pressed', String(scoped));
+  scopeBtn.textContent = scoped ? 'UNZOOM' : 'SCOPE';
+  crosshair.style.display = scoped ? 'block' : 'none';
+});
+
+/* ============================ quality toggle ============================ */
+const qLow = document.getElementById('qLow'), qHigh = document.getElementById('qHigh');
+let quality = 'High';
+function applyQuality(q){
+  quality = q;
+  qLow.classList.toggle('active', q === 'Low');
+  qHigh.classList.toggle('active', q === 'High');
+  renderer.setPixelRatio(q === 'High' ? Math.min(window.devicePixelRatio, 2) : 1);
+  const size = q === 'High' ? 2048 : 512;
+  if (sun.shadow.mapSize.x !== size){
+    sun.shadow.mapSize.set(size, size);
+    if (sun.shadow.map){ sun.shadow.map.dispose(); sun.shadow.map = null; }
+  }
+  buildRocks(q === 'High' ? 90 : 22);
+}
+qLow.addEventListener('click', () => applyQuality('Low'));
+qHigh.addEventListener('click', () => applyQuality('High'));
+
+/* ============================ FPS + loop ============================ */
+const fpsEl = document.getElementById('fps');
+let frames = 0, lastFpsTime = performance.now(), lastFps = 0;
+function animate(){
+  requestAnimationFrame(animate);
+  updateCamera();
+  sky.position.copy(camera.position);
+  renderer.render(scene, camera);
+  frames++;
+  const now = performance.now();
+  const dt = now - lastFpsTime;
+  if (dt >= 500){
+    lastFps = Math.round(frames * 1000 / dt);
+    const q = quality === 'High' ? 'High · shadows 2048 · 90 rocks' : 'Low · shadows 512 · 22 rocks';
+    fpsEl.innerHTML = 'FPS: ' + lastFps + ' <span>(' + q + ')</span>';
+    frames = 0; lastFpsTime = now;
+  }
+}
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+window.__game = {
+  getFps: () => lastFps,
+  getRockCount: () => rockGroup.children.length,
+  isScoped: () => scoped,
+  getFov: () => camera.fov,
+  getQuality: () => quality,
+  three: THREE
+};
+animate();
+</script>
+</body>
+</html>
